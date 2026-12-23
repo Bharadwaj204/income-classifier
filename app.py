@@ -1,58 +1,39 @@
-import streamlit as st
-import joblib
+from pathlib import Path
+
 import pandas as pd
-import numpy as np
-import os
+import streamlit as st
+from sklearn.ensemble import GradientBoostingClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
 
-# Base path for consistent file access
-base_path = os.path.dirname(os.path.abspath(__file__))
-
-# Load model
-model_path = os.path.join(base_path, 'models', 'best_model.pkl')
-model = joblib.load(model_path)
-
-# Load encoders
-encoder_columns = ['Country', 'Education', 'Marital Status', 'Occupation', 'Race', 'Relationship', 'Sex', 'Workclass']
-encoders = {
-    col: joblib.load(os.path.join(base_path, 'models', 'encoders', f'{col}_encoder.pkl'))
-    for col in encoder_columns
-}
-
-# Handle encoding with fallback for unseen labels
-def safe_label_encode(value, encoder, col_name):
-    # Ensure value is passed as a list for consistent processing
-    value_list = [value] if not isinstance(value, list) else value
-    
-    if value_list[0] in encoder.classes_:
-        return encoder.transform(value_list)[0]
-    else:
-        st.warning(f"⚠️ '{value_list[0]}' is unseen for {col_name}. Using fallback index 0.")
-        return 0  # Fallback to index 0 (e.g., 'Private', 'White', etc.)
-
-# Preprocessing function
-def preprocess_input_data(data):
-    for col, encoder in encoders.items():
-        if col in data.columns:
-            # Make sure to apply the encoding safely
-            data[col] = safe_label_encode(data[col].iloc[0], encoder, col)
-        else:
-            st.warning(f"⚠️ Missing column: {col}. Adding default value.")
-            data[col] = 0  # Fallback if column is missing
-    return data
-
-# Ensure all features from the model are in the input data
-def ensure_all_features(input_data, model):
-    model_features = model.feature_names_in_
-    for feature in model_features:
-        if feature not in input_data.columns:
-            st.warning(f"⚠️ Missing feature '{feature}'. Adding default value.")
-            input_data[feature] = 0  # Fallback for missing features
-    return input_data[model_features]  # Ensure feature order matches training
-
-# Streamlit UI
 st.set_page_config(page_title="Income Classifier", layout="centered")
+
+
+@st.cache_resource(show_spinner="Training the classifier from the bundled dataset…")
+def train_classifier():
+    # Generated pickles are excluded from Git. Recreate the model and encoders together.
+    path = Path(__file__).resolve().parent / "data" / "adult_income.csv"
+    data = pd.read_csv(path, skipinitialspace=True).dropna()
+    labels = data.pop("Above/Below 50k").str.strip().map({"<=50K": 0, ">50K": 1})
+    if labels.isna().any() or labels.nunique() != 2:
+        raise ValueError("Unexpected income classes in the training data")
+    data = data.drop(columns=["fnlgwt"])
+    train, test, y_train, y_test = train_test_split(data, labels, test_size=0.2, random_state=42)
+    train, test = train.copy(), test.copy()
+    encoders = {}
+    for column in data.select_dtypes(exclude="number"):
+        encoder = LabelEncoder().fit(train[column])
+        train[column] = encoder.transform(train[column])
+        codes = {name: idx for idx, name in enumerate(encoder.classes_)}
+        test[column] = test[column].map(codes).fillna(-1).astype(int)
+        encoders[column] = encoder
+    model = GradientBoostingClassifier(random_state=42).fit(train, y_train)
+    return model, encoders, model.score(test, y_test), len(test)
+
+
 st.title("Income Classification Predictor")
-st.write("Enter the details below to predict if income is above or below $50K.")
+st.caption("Educational demo using the historical Adult dataset. Use fictional examples only. The output is unsuitable for decisions about individuals.")
+model, encoders, accuracy, test_size = train_classifier()
 
 # Input fields
 age = st.number_input("Age", min_value=17, max_value=100, value=30)
@@ -87,19 +68,12 @@ input_data = {
 }
 input_df = pd.DataFrame([input_data])
 
-# Prediction logic
 if st.button("Predict"):
-    with st.spinner("Predicting..."):
-        processed_input = preprocess_input_data(input_df.copy())
+    for column, encoder in encoders.items():
+        input_df[column] = encoder.transform(input_df[column])
+    prediction = model.predict(input_df.loc[:, model.feature_names_in_])[0]
+    result = "Above 50K" if prediction == 1 else "50K or below"
+    st.success(f"Predicted income class: **{result}**")
 
-        # Ensure all features are present in the input data
-        processed_input = ensure_all_features(processed_input, model)
-
-        # Prediction
-        prediction = model.predict(processed_input)[0]
-        result = "Above 50K" if prediction == 1 else "Below 50K"
-        st.success(f"💼 Predicted income class: **{result}**")
-
-# Optional model performance display
-st.subheader("Model Performance (on test data)")
-st.write("✅ Gradient Boosting Classifier Accuracy: **0.8709**")
+st.subheader("Model performance")
+st.write(f"Gradient boosting accuracy on {test_size:,} held-out examples: **{accuracy:.2%}**")
